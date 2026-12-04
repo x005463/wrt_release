@@ -1,0 +1,127 @@
+name: Publish WRT (from artifact)
+run-name: Publish - ${{ inputs.model }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        required: true
+        description: Device Model
+        type: choice
+        default: zn_m2_libwrt
+        options:
+          - aliyun_ap8220_immwrt
+          - aliyun_ap8220_libwrt
+          - cmcc_rax3000m_immwrt
+          - cudy_tr3000_immwrt
+          - gemtek_w1701k_immwrt
+          - jdcloud_ax6000_immwrt
+          - jdcloud_ipq60xx_immwrt
+          - jdcloud_ipq60xx_libwrt
+          - link_nn6000v2_immwrt
+          - linksys_mx4x00_immwrt
+          - linksys_mx4x00_libwrt
+          - n1_immwrt
+          - philips_ly1800_libwrt
+          - qihoo_360v6_immwrt
+          - redmi_ax5_immwrt
+          - redmi_ax6_immwrt
+          - redmi_ax6_libwrt
+          - zn_m2_immwrt
+          - zn_m2_libwrt
+          - x64_immwrt
+          - supergateway_s20m_immwrt
+          - nokia_040g_immwrt
+      run_id:
+        required: false
+        description: "Build WRT run ID; leave empty to use the latest successful build for the selected model"
+        default: ""
+      tag:
+        required: false
+        description: "Release tag; leave empty to use the artifact name"
+        default: ""
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve build run and artifact
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          MODEL="${{ inputs.model }}"
+          RUN_ID="${{ inputs.run_id }}"
+          TAG="${{ inputs.tag }}"
+
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh api "repos/$REPO/actions/workflows/build_wrt.yml/runs?status=success&per_page=100" \
+              --jq ".workflow_runs[] | select(.display_title == \"Build - $MODEL\") | .id" | head -n 1)
+          fi
+
+          if [ -z "$RUN_ID" ]; then
+            echo "No successful Build WRT run found for model: $MODEL" >&2
+            exit 1
+          fi
+
+          ARTIFACT=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" \
+            --jq '.artifacts[0].name // empty')
+          if [ -z "$ARTIFACT" ]; then
+            echo "No artifact found in run $RUN_ID" >&2
+            exit 1
+          fi
+
+          if [ -z "$TAG" ]; then
+            TAG="$ARTIFACT"
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Using run: $RUN_ID"
+          echo "Using artifact: $ARTIFACT"
+          echo "Using tag: $TAG"
+
+      - name: Download build artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./release
+          gh run download "${{ steps.resolve.outputs.run_id }}" \
+            --repo "${{ github.repository }}" \
+            --name "${{ steps.resolve.outputs.artifact }}" \
+            --dir ./release
+
+          mkdir -p ./release-flat
+          find ./release -type f -exec cp -f {} ./release-flat/ \;
+          echo "Files to publish:"
+          find ./release-flat -maxdepth 1 -type f -printf '%f\n' | sort
+
+          COUNT=$(find ./release-flat -maxdepth 1 -type f | wc -l)
+          if [ "$COUNT" -eq 0 ]; then
+            echo "No files found to publish" >&2
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3.0.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.resolve.outputs.tag }}
+          name: ${{ steps.resolve.outputs.tag }}
+          body: |
+            ### Firmware release
+
+            - Model: `${{ inputs.model }}`
+            - Source build: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ steps.resolve.outputs.run_id }}
+            - Artifact: `${{ steps.resolve.outputs.artifact }}`
+          files: ./release-flat/*
+          fail_on_unmatched_files: true
